@@ -9,6 +9,7 @@ Run: python3 sonoluminescence_designer.py
 CLI: python3 sonoluminescence_designer.py --report
      python3 sonoluminescence_designer.py --radius-mm 36.28 --frequency-khz 40 --report
      python3 sonoluminescence_designer.py --config settings.json --report --csv sweep.csv
+     python3 sonoluminescence_designer.py --impedance-csv synthetic_impedance_example.csv --compare-impedance capacitance
      python3 sonoluminescence_designer.py --self-test
 GUI needs Tkinter (included with python.org macOS/Windows installers; on Debian
 install python3-tk). No NumPy, SciPy, matplotlib, network, or hardware access.
@@ -137,6 +138,7 @@ class Settings:
     provenance: dict = field(default_factory=dict)
 
 VERSION = '2.0'
+COMPARISON_MODELS = ('capacitance', 'BVD')
 PROVENANCE_STATES = ['assumed', 'measured', 'datasheet', 'unknown']
 PROVENANCE_EXCLUDED = {'impedance_data', 'impedance_scope', 'impedance_bank_count',
     'impedance_filename', 'impedance_notes', 'provenance'}
@@ -272,6 +274,22 @@ def piezo_z(s,f):
         zm=s.piezo_resistance+1j*w*lm+1/(1j*w*cm)
         z=1/(1j*w*c+1/zm)
     return z/s.parallel_count
+
+def compare_impedance(s, model):
+    """Return (Hz, measured bank Z, modeled bank Z) rows and RMS complex error in ohms."""
+    if model not in COMPARISON_MODELS:
+        raise ValueError('Comparison model must be capacitance or BVD')
+    # Embedded measurements can be present even when the active model is analytical.
+    validate(replace(s, model='measured'))
+    reference = replace(s, model=model)
+    divisor = s.parallel_count if s.impedance_scope == 'per piezo' else 1
+    rows = []
+    for frequency_hz, resistance, reactance in s.impedance_data:
+        measured = complex(resistance, reactance) / divisor
+        rows.append((frequency_hz, measured, piezo_z(reference, frequency_hz)))
+    errors = (abs(measured - modeled) for _, measured, modeled in rows)
+    rms_error = math.hypot(*errors) / math.sqrt(len(rows))
+    return rows, rms_error
 
 def chosen_l(s,f):
     return max(0,-piezo_z(s,f).imag/(2*math.pi*f)) if s.tuning=='automatic' else s.inductance_mh*1e-3
@@ -572,7 +590,9 @@ def gui(initial):
             widget.grid(row=row,column=1,sticky='ew',padx=6)
     book=ttk.Notebook(right); book.pack(fill='both',expand=True)
     results=ttk.Frame(book); plots=ttk.Frame(book); helpframe=ttk.Frame(book)
-    book.add(results,text='Design results'); book.add(plots,text='Frequency sweep'); book.add(helpframe,text='Model / instructions')
+    comparison=ttk.Frame(book,padding=8)
+    book.add(results,text='Design results'); book.add(plots,text='Frequency sweep')
+    book.add(comparison,text='Impedance comparison'); book.add(helpframe,text='Model / instructions')
     def text_widget(parent):
         t=tk.Text(parent,wrap='word',font=('Courier',11),padx=12,pady=12)
         b=ttk.Scrollbar(parent,command=t.yview); t.configure(yscrollcommand=b.set)
@@ -588,6 +608,86 @@ def gui(initial):
         for k,v in variables.items():
             old=getattr(initial,k); values[k]=v.get() if isinstance(old,str) else float(v.get())
         obj=replace(state['settings'], **values); validate(obj); obj.parallel_count=int(obj.parallel_count); return obj
+
+    comparison_tools = ttk.Frame(comparison)
+    comparison_tools.pack(fill='x')
+    ttk.Label(comparison_tools, text='Comparison model').pack(side='left')
+    comparison_model = tk.StringVar(value=initial.model if initial.model in COMPARISON_MODELS else 'capacitance')
+    ttk.Combobox(comparison_tools, textvariable=comparison_model, values=COMPARISON_MODELS,
+                 state='readonly', width=14).pack(side='left', padx=6)
+    comparison_summary = tk.StringVar()
+    ttk.Label(comparison, textvariable=comparison_summary, wraplength=480).pack(anchor='w', pady=6)
+    chart = tk.Canvas(comparison, bg='#101c2d', highlightthickness=0, width=300, height=200)
+    chart.pack(fill='both', expand=True)
+    comparison_rows = []
+
+    def clear_comparison(*args):
+        nonlocal comparison_rows
+        comparison_rows = []
+        comparison_summary.set('Click Compare to use the current settings.' if state['settings'].impedance_data
+                               else 'Load settings with impedance samples or use Import impedance.')
+        chart.delete('all')
+
+    def draw_comparison(event=None):
+        if not comparison_rows:
+            return
+        chart.delete('all')
+        width, height = chart.winfo_width(), chart.winfo_height()
+        if width < 180 or height < 170:
+            return
+        left, right = 80, width - 28
+        low_hz, high_hz = comparison_rows[0][0], comparison_rows[-1][0]
+        def x_at(f):
+            return left + (f - low_hz) / (high_hz - low_hz) * (right - left)
+
+        for panel, (component, title) in enumerate((('real', 'Resistance R'), ('imag', 'Reactance X'))):
+            top = panel * (height - 25) / 2 + 32
+            bottom = (panel + 1) * (height - 25) / 2 - 22
+            measured = [getattr(z, component) for _, z, _ in comparison_rows]
+            modeled = [getattr(z, component) for _, _, z in comparison_rows]
+            low, high = min(min(measured), min(modeled)), max(max(measured), max(modeled))
+            margin = (high - low) * 0.05 or max(abs(low) * 0.05, 1.0)
+            low, high = low - margin, high + margin
+            def y_at(value):
+                return bottom - (value - low) / (high - low) * (bottom - top)
+
+            chart.create_text(left, top - 16, text=title + ' (bank Ω)', anchor='w', fill='white')
+            for value in (low, (low + high) / 2, high):
+                y = y_at(value)
+                chart.create_line(left, y, right, y, fill='#304359')
+                chart.create_text(left - 5, y, text=f'{value:.4g}', anchor='e', fill='#c7d3e1')
+            line = []
+            for (f, _, _), model_value in zip(comparison_rows, modeled):
+                line.extend((x_at(f), y_at(model_value)))
+            chart.create_line(*line, fill='#ffce70', width=2)
+            for (f, _, _), sample in zip(comparison_rows, measured):
+                x, y = x_at(f), y_at(sample)
+                chart.create_oval(x-2, y-2, x+2, y+2, fill='#67d8ff', outline='')
+            for tick in range(3):
+                f = low_hz + (high_hz - low_hz) * tick / 2
+                chart.create_text(x_at(f), bottom + 11, text=f'{f/1000:.5g}', fill='#c7d3e1')
+        chart.create_text((left + right) / 2, height - 12, text='Frequency (kHz)', fill='white')
+
+    def refresh_comparison():
+        nonlocal comparison_rows
+        clear_comparison()
+        try:
+            s = read()
+            model = comparison_model.get()
+            comparison_rows, rms_error = compare_impedance(s, model)
+        except (ValueError, OverflowError, ZeroDivisionError) as e:
+            comparison_summary.set(str(e))
+            return
+        comparison_summary.set(f'{len(comparison_rows)} samples · Complex RMS error {rms_error:.4g} Ω\n'
+                               f'Measured points (dots) · {model} at sample frequencies (line)')
+        draw_comparison()
+
+    ttk.Button(comparison_tools, text='Compare', command=refresh_comparison).pack(side='left')
+    comparison_model.trace_add('write', clear_comparison)
+    for var in variables.values():
+        var.trace_add('write', clear_comparison)
+    chart.bind('<Configure>', draw_comparison)
+    clear_comparison()
     def draw():
         s=state['settings']
         try:
@@ -741,8 +841,44 @@ def self_test():
     assert 'No finite drive' in report(replace(astate,coupling_percent=0))
     assert Settings(**{'radius_mm':36.28}).coupling_percent==1 # old JSON compatible
     test_measurement_update()
+    test_impedance_comparison()
     print('PASS: acoustic energy normalization, pressure/voltage scaling, efficiency scaling, zero coupling, detuning, calibration, old settings.')
     print('PASS: cavity roots/scaling, LC tuning, BVD resonance, parallel scaling, power balance, target inversion, validation, sweep.')
+
+def test_impedance_comparison():
+    # Neither the drive nor the acoustic resonance is in measurement coverage.
+    bank = replace(Settings(), model='BVD', parallel_count=2, impedance_bank_count=2,
+                   target='manual', manual_khz=10, acoustic_frequency_khz=60)
+    frequencies = [30250, 40000, 43750]
+    capacitor = replace(bank, model='capacitance')
+    predictions = [piezo_z(capacitor, f) for f in frequencies]
+    offsets = [3+4j, -3-4j, 0j]
+    observations = [z+offset for z, offset in zip(predictions, offsets)]
+    bank.impedance_data = [[f, z.real, z.imag] for f, z in zip(frequencies, observations)]
+    rows, rms = compare_impedance(bank, 'capacitance')
+    assert rows == list(zip(frequencies, observations, predictions))
+    assert math.isclose(rms, math.sqrt(50/3))
+    assert bank.model == 'BVD'
+
+    # An individual piezo has twice the impedance of this two-unit bank.
+    single = replace(bank, model='measured', impedance_scope='per piezo',
+                     impedance_data=[[f, 2*r, 2*x] for f, r, x in bank.impedance_data])
+    assert compare_impedance(single, 'capacitance') == (rows, rms)
+    assert single.model == 'measured'
+
+    bvd = [piezo_z(bank, f) for f in frequencies]
+    exact = replace(bank, impedance_data=[[f, z.real, z.imag] for f, z in zip(frequencies, bvd)])
+    rows, rms = compare_impedance(exact, 'BVD')
+    assert rows == list(zip(frequencies, bvd, bvd)) and rms == 0
+    for invalid in [replace(bank, impedance_data=[]), replace(bank, parallel_count=3)]:
+        try:
+            compare_impedance(invalid, 'capacitance')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Comparison accepted missing or mismatched bank measurements')
+    print('PASS: measured vs modeled bank impedance, complex RMS error, scope and count checks.')
+
 
 def test_measurement_update():
     import tempfile
@@ -806,21 +942,34 @@ def main():
     parser.add_argument('--radius-mm',type=float); parser.add_argument('--frequency-khz',type=float)
     parser.add_argument('--csv'); parser.add_argument('--self-test',action='store_true')
     parser.add_argument('--impedance-csv',help='Import f_hz,r_ohm,x_ohm or f_hz,z_ohm,phase_deg')
+    parser.add_argument('--compare-impedance', choices=COMPARISON_MODELS,
+        help='Print RMS complex bank impedance error at the imported sample frequencies')
     parser.add_argument('--impedance-scope',choices=['bank','per piezo'],default='bank')
     parser.add_argument('--measurement-notes',default='')
     parser.add_argument('--save-config',help='Save settings including embedded impedance and provenance')
     args=parser.parse_args()
     if args.self_test: self_test(); return
-    s=Settings(**json.loads(Path(args.config).read_text())) if args.config else Settings()
-    if args.radius_mm is not None: s.radius_mm=args.radius_mm
-    if args.frequency_khz is not None: s.target='manual'; s.manual_khz=args.frequency_khz
-    if args.impedance_csv:
-        s=import_impedance(s,args.impedance_csv,args.impedance_scope,args.measurement_notes)
-    validate(s)
+    try:
+        s=Settings(**json.loads(Path(args.config).read_text())) if args.config else Settings()
+        if args.radius_mm is not None: s.radius_mm=args.radius_mm
+        if args.frequency_khz is not None: s.target='manual'; s.manual_khz=args.frequency_khz
+        if args.impedance_csv:
+            s=import_impedance(s,args.impedance_csv,args.impedance_scope,args.measurement_notes)
+        validate(s)
+        if args.compare_impedance:
+            rows, rms_error = compare_impedance(s, args.compare_impedance)
+            print(f'Bank impedance comparison against {args.compare_impedance} model')
+            print(f'{len(rows)} samples from {rows[0][0]:g} to {rows[-1][0]:g} Hz '
+                  f'(input scope: {s.impedance_scope}, parallel count: {s.parallel_count:g})')
+            print(f'RMS complex impedance error: {rms_error:.6g} ohm')
+    except (OSError, TypeError, ValueError) as error:
+        parser.error(str(error))
     if args.save_config: Path(args.save_config).write_text(json.dumps(asdict(s),indent=2))
     if args.csv: save_csv(s,args.csv)
     if args.report: print(report(s))
     elif not args.csv and not args.save_config:
+        if args.compare_impedance:
+            return
         try: gui(s)
         except ImportError: parser.exit(1,'GUI requires Tkinter. Use --report or install Tk support.\n')
         except Exception as e: parser.exit(1,f'GUI could not start: {e}\nUse --report on a machine without a display.\n')
