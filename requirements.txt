@@ -1,0 +1,10 @@
+# Dependencies for sonoluminescence_designer.py
+# Python 3.9 or newer.
+# No third-party pip packages are required: all imports are standard library.
+# This comments-only requirements file is intentional.
+#
+# The desktop GUI requires Tkinter, which is installed with Python or your OS,
+# not with pip. On Debian/Ubuntu: sudo apt install python3-tk
+# On Windows/macOS, use a Python installer that includes Tcl/Tk (e.g. python.org).
+# CLI report generation and --self-test do not require Tkinter.
+# NumPy, SciPy, and matplotlib are NOT required to run this script.
