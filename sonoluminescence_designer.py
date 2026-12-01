@@ -84,7 +84,6 @@ import csv
 import json
 import math
 from dataclasses import dataclass, asdict, replace, field
-from bisect import bisect_left
 from pathlib import Path
 
 @dataclass
@@ -186,11 +185,19 @@ def measured_z(s, f):
     rows = s.impedance_data
     if not rows or not rows[0][0] <= f <= rows[-1][0]:
         raise ValueError(f'{f/1000:.6g} kHz is outside measured impedance coverage; extrapolation is disabled')
-    idx = bisect_left([row[0] for row in rows], f)
-    if idx < len(rows) and rows[idx][0] == f:
-        z = complex(rows[idx][1], rows[idx][2])
+    # Find the first frequency >= f directly in the sorted measurement rows.
+    lo, hi = 0, len(rows) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if rows[mid][0] < f:
+            lo = mid + 1
+        else:
+            hi = mid
+    b = rows[lo]
+    if b[0] == f:
+        z = complex(b[1], b[2])
     else:
-        a, b = rows[idx-1], rows[idx]
+        a = rows[lo - 1]
         t = (f-a[0])/(b[0]-a[0])
         z = complex(a[1]+t*(b[1]-a[1]), a[2]+t*(b[2]-a[2]))
     if abs(z)<1e-12: raise ValueError('Interpolated impedance is zero; refine measurements near this frequency')
@@ -403,7 +410,7 @@ def pressure_report(s,d):
         '  Benchmark: Brenner et al., Rev. Mod. Phys. 74 (2002), p.435, DOI 10.1103/RevModPhys.74.425.']
     return lines
 
-def report(s):
+def report(s, *, sweep_data=None):
     d=calculate(s); p=d['p']; q=d['req']; f=d['f']; L=d['L']
     volume=4*math.pi*s.radius_mm**3/3/1000
     lines=['SONOLUMINESCENCE DESIGN WORKBENCH v'+VERSION,'PRELIMINARY MODEL - NOT A VERIFIED HARDWARE DESIGN','',
@@ -470,7 +477,7 @@ def report(s):
             trial=replace(s,acoustic_q=qa)
             value=acoustic_point(trial,f,p['piezo_rms'])['center_peak_bar']
             lines.append(f'  Acoustic Q={qa:g}: {value:.4g} bar peak; not a hardware adjustment or uncertainty interval.')
-    data=sweep(s)
+    data=sweep(s) if sweep_data is None else sweep_data
     failures=[row for row in data if not row['within_entered_limits']]
     lines += ['', 'SWEEP LIMIT SCREENING',
         f"  Evaluated {len(data)} points from {data[0]['f_hz']/1000:g} to {data[-1]['f_hz']/1000:g} kHz; {len(failures)} exceed entered electrical limits.",
@@ -512,11 +519,12 @@ def sweep(s):
     if s.model=='measured': frequencies.update(row[0] for row in s.impedance_data if lo<=row[0]<=hi)
     return [annotated_point(s,f,L) for f in sorted(frequencies)]
 
-def save_csv(s,path):
+def save_csv(s,path, *, sweep_data=None):
     keys=['f_hz','current_rms','piezo_rms','piezo_power_w','source_power_w','coil_copper_w','resistor_w','inductor_rms','total_impedance','phase_deg','center_peak_pa','center_rms_pa','center_peak_bar','acoustic_response','pressure_target_ratio']
     keys += ['max_source_rms','limiting_constraint','exceeded_limits','within_entered_limits','piezo_voltage_rating_known','within_generator_range','envelope_piezo_rms','envelope_current_rms','envelope_piezo_power_w','envelope_center_peak_kpa']
+    data = sweep(s) if sweep_data is None else sweep_data
     with open(path,'w',newline='') as out:
-        w=csv.DictWriter(out,fieldnames=keys,extrasaction='ignore'); w.writeheader(); w.writerows(sweep(s))
+        w=csv.DictWriter(out,fieldnames=keys,extrasaction='ignore'); w.writeheader(); w.writerows(data)
 
 FIELDS=[
  ('Sphere / acoustic model',[
@@ -583,17 +591,17 @@ def gui(initial):
     ttk.Label(root,textvariable=status,padding=6).pack(side='bottom',fill='x')
     buttons=ttk.Frame(root,padding=8); buttons.pack(side='bottom',fill='x')
     state={'settings':initial}
+    last_sweep = None
     def read():
         values={}
         for k,v in variables.items():
             old=getattr(initial,k); values[k]=v.get() if isinstance(old,str) else float(v.get())
         obj=replace(state['settings'], **values); validate(obj); obj.parallel_count=int(obj.parallel_count); return obj
     def draw():
-        s=state['settings']
-        try:
-            data=sweep(s); target=frequency(s)/1000; flo,fhi=coverage(s)
-        except ValueError as e:
-            plot.delete('all'); plot.create_text(20,30,anchor='nw',width=450,text=str(e),fill='white'); return
+        if last_sweep is None:
+            return
+        s, data = last_sweep
+        target=frequency(s)/1000; flo,fhi=coverage(s)
         plot.delete('all'); width=max(plot.winfo_width(),500); height=max(plot.winfo_height(),350)
         for idx,(key,title,color) in enumerate([('piezo_rms','Piezo voltage (V RMS)','#67d8ff'),('current_rms','Series current (A RMS)','#ffce70'),('piezo_power_w','Piezo real electrical input (W)','#a5df9f'),('center_peak_kpa','Center pressure (kPa PEAK)','#dda8ff')]):
             top=25+idx*(height-40)/4; bottom=top+(height-40)/4-45; x0=70; x1=width-25
@@ -629,11 +637,20 @@ def gui(initial):
                 plot.create_text(xx(f*1000),bottom+14,text=f'{f:.1f}',fill='#c7d3e1')
         plot.create_text(width-25,height-8,anchor='e',text='kHz | solid: requested; dashed: limit envelope; red: exceeds limits; pink: target',fill='#c7d3e1')
     def calculate_click():
+        nonlocal last_sweep
         try:
-            s=read(); result=report(s); state['settings']=s
+            s=read()
+            data=sweep(s)
+            result=report(s, sweep_data=data)
+            state['settings']=s
+            last_sweep = s, data
             output.configure(state='normal'); output.delete('1.0','end'); output.insert('1.0',result); output.configure(state='disabled'); draw()
             status.set('Calculated. Plot uses fixed chosen L; electrical limits are flagged, not simulated as clipping.')
-        except (ValueError,OverflowError,ZeroDivisionError) as e: messagebox.showerror('Check inputs',str(e))
+        except (ValueError,OverflowError,ZeroDivisionError) as e:
+            if last_sweep is None:
+                plot.delete('all')
+                plot.create_text(20,30,anchor='nw',width=450,text=str(e),fill='white')
+            messagebox.showerror('Check inputs',str(e))
     def export(kind):
         try:
             s=read(); ext={'settings':'.json','report':'.txt','sweep':'.csv'}[kind]
@@ -758,6 +775,13 @@ def test_measurement_update():
         measured=import_impedance(base,path,notes='synthetic test data')
         assert piezo_z(measured,40000)==complex(30,-80)
         assert piezo_z(measured,30000)==complex(20,-100)
+        # Uneven spacing and a change in slope distinguish the two brackets.
+        uneven=replace(measured,impedance_data=[(30000,20,-100),[35000,40,-60],(50000,10,0)])
+        assert piezo_z(uneven,32500)==complex(30,-80)
+        assert piezo_z(uneven,35000)==complex(40,-60)
+        assert piezo_z(uneven,42500)==complex(25,-30)
+        assert piezo_z(uneven,50000)==complex(10,0)
+        rejects(lambda: piezo_z(uneven,50001))
         assert abs(chosen_l(measured,40000)-80/(2*math.pi*40000))<1e-15
         single=import_impedance(base,path,'per piezo')
         assert piezo_z(single,40000)==complex(15,-40)
@@ -766,6 +790,11 @@ def test_measurement_update():
         rejects(lambda: acoustic_parameters(replace(measured,acoustic_frequency_khz=20)))
         points=sweep(measured)
         assert points[0]['f_hz']==30000 and points[-1]['f_hz']==50000
+        export_path=Path(directory)/'previous.csv'
+        save_csv(measured,export_path,sweep_data=points)
+        original_export=export_path.read_bytes()
+        rejects(lambda: save_csv(replace(measured,sweep_min_khz=60,sweep_max_khz=70),export_path))
+        assert export_path.read_bytes()==original_export
         labels={'acoustic_q':{'status':'measured','note':'ringdown test'}}
         restored=Settings(**json.loads(json.dumps(asdict(replace(measured,provenance=labels)))))
         assert restored.impedance_data==measured.impedance_data and origin(restored,'acoustic_q')=='measured'
@@ -818,8 +847,9 @@ def main():
         s=import_impedance(s,args.impedance_csv,args.impedance_scope,args.measurement_notes)
     validate(s)
     if args.save_config: Path(args.save_config).write_text(json.dumps(asdict(s),indent=2))
-    if args.csv: save_csv(s,args.csv)
-    if args.report: print(report(s))
+    data = sweep(s) if args.csv else None
+    if args.csv: save_csv(s,args.csv, sweep_data=data)
+    if args.report: print(report(s, sweep_data=data))
     elif not args.csv and not args.save_config:
         try: gui(s)
         except ImportError: parser.exit(1,'GUI requires Tkinter. Use --report or install Tk support.\n')
