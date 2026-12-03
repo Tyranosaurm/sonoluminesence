@@ -68,6 +68,8 @@ python3 -m tkinter
 
 The left control panel scrolls. The right-hand tabs are **Design results**, **Frequency sweep**, and **Model / instructions**.
 
+The additional **Ringdown** tab estimates loaded acoustic Q from a measured decay.
+
 The sweep holds the chosen inductor and requested amplifier output constant. Solid curves show the requested ideal response; dashed curves show the maximum sinusoidal response allowed by the entered electrical limits at each frequency. Red shading marks sampled intervals where the requested drive exceeds a limit. These curves do **not** simulate clipping or a physical protection controller. A large solid-curve peak can describe an unattainable operating point. The envelope does not include unspecified voltage, thermal, stability, or material limits. The piezo voltage rating remains explicitly unresolved when entered as zero.
 
 For imported impedance, the sweep is clipped to the available frequency range. Drive frequency must be inside that range. The energy pressure estimate also requires the acoustic resonance inside that range. A calibrated pressure model does not need electrical conductance at the acoustic resonance.
@@ -108,6 +110,9 @@ python3 sonoluminescence_designer.py --config settings.json
 | `--report` | Print the text report instead of launching the GUI |
 | `--csv PATH` | Export a sweep; does not launch the GUI |
 | `--self-test` | Run built-in numerical checks and exit |
+| `--ringdown-csv PATH` | Preview a fit to a free-decay amplitude envelope |
+| `--ringdown-frequency-hz HZ` | Supply the oscillation frequency measured during that decay, in Hz |
+| `--apply-ringdown` | Use the fitted Q and natural resonance for `--report`, `--csv`, or `--save-config` |
 | `--impedance-csv PATH` | Import measured impedance and select the measured model |
 | `--impedance-scope bank` | Interpret CSV as the complete bank (default); use `"per piezo"` for a single unit |
 | `--measurement-notes TEXT` | Record measurement conditions with an imported dataset |
@@ -193,6 +198,29 @@ The screening ceiling considers entered supply swing, amplifier current, amplifi
 In calibrated mode, the entered sensitivity replaces the energy-derived sensitivity. Coupling, density, and modal volume no longer determine pressure amplitude, but acoustic Q still determines detuning response. Recalibrate after changing the vessel, mounting, transducer bank, or other relevant conditions.
 
 The comparison value is the acoustic pressure amplitude about the ambient pressure, not absolute pressure, RMS pressure, or peak-to-peak pressure. One bar is 100 kPa. The script uses 1.2–1.4 bar peak as a typical comparison band, not a universal onset threshold. See the reference and limitations below.
+
+### Estimating acoustic Q from ringdown
+
+Choose a portion of the free decay dominated by one acoustic mode, after the drive stops and before the signal reaches the noise floor. Supply the oscillation frequency measured from that same recording in Hz. The CSV contains the **amplitude envelope** in positive linear units at three or more strictly increasing times in milliseconds. Relative amplitudes such as pickup voltage work. For a signed waveform, extract peak amplitudes first. Convert dB or power readings to linear amplitude before import.
+
+This synthetic example represents a 2 ms amplitude decay time. Save it as `decay.csv` to try the commands below.
+
+```csv
+time_ms,amplitude
+0,1
+1,0.606530659713
+2,0.367879441171
+4,0.135335283237
+```
+
+```bash
+python3 sonoluminescence_designer.py --ringdown-csv decay.csv --ringdown-frequency-hz 20000
+python3 sonoluminescence_designer.py --ringdown-csv decay.csv --ringdown-frequency-hz 20000 --apply-ringdown --save-config fitted.json
+```
+
+The first command previews the fit. The second saves `acoustic_q` and `acoustic_frequency_khz` with measured provenance, including the source filename and fit summary. Add `--config settings.json` to apply the fit to an existing design. In the GUI, open **Ringdown**, choose the CSV, enter the frequency, and click **Preview fit**. Choose **Apply Q and resonance** to update those two fields, then **Calculate** or **Save settings**.
+
+The fit uses ordinary least squares on `ln(amplitude)` versus time, with equal weight for each sample. For an envelope `A(t) = A0 exp(-t/τ)`, the fitted slope is `-1/τ`. With τ in seconds and measured oscillation frequency `fd` in Hz, the natural resonance is `f0 = sqrt(fd² + (1/(2πτ))²)` and the loaded quality factor is `Q = π f0 τ`. The example gives about 20,000.158 Hz and Q = 125.665. The workbench accepts decaying fits with Q ≥ 1. The reported R² measures how closely log amplitude follows a straight line over the supplied interval. Multiple modes and the noise floor can bias the fitted decay time.
 
 ### Sweep and generator
 
