@@ -145,6 +145,96 @@ def origin(s, key):
     item = s.provenance.get(key, {})
     return item.get('status', 'assumed')
 
+@dataclass(frozen=True)
+class RingdownFit:
+    sample_count: int
+    tau_ms: float
+    r_squared: float
+    frequency_hz: float
+    natural_hz: float
+    acoustic_q: float
+
+
+def fit_ringdown(path, frequency_hz):
+    """Fit the log of a single-mode amplitude envelope against time."""
+    if not math.isfinite(frequency_hz) or frequency_hz <= 0:
+        raise ValueError('Ringdown oscillation frequency must be positive and finite (Hz)')
+    times, log_amplitudes = [], []
+    with open(path, newline='', encoding='utf-8-sig') as stream:
+        reader = csv.DictReader(stream, strict=True)
+        try:
+            headers = reader.fieldnames or []
+            if sorted(headers) != ['amplitude', 'time_ms']:
+                raise ValueError('Ringdown CSV needs two columns named time_ms and amplitude')
+            for row in reader:
+                try:
+                    if None in row:
+                        raise ValueError('too many columns')
+                    time_ms = float(row['time_ms'])
+                    amplitude = float(row['amplitude'])
+                    if not math.isfinite(time_ms) or (times and time_ms <= times[-1]):
+                        raise ValueError('times must be finite and strictly increasing')
+                    if not math.isfinite(amplitude) or amplitude <= 0:
+                        raise ValueError('amplitudes must be positive and finite')
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f'Ringdown CSV line {reader.line_num}: {error}') from error
+                times.append(time_ms)
+                log_amplitudes.append(math.log(amplitude))
+        except csv.Error as error:
+            raise ValueError(f'Ringdown CSV line {reader.line_num}: {error}') from error
+
+    count = len(times)
+    if count < 3:
+        raise ValueError('Ringdown fit requires at least three amplitude samples')
+    # Scale time to [0, 1] before centering so the fit is independent of the time origin.
+    span_ms = times[-1] - times[0]
+    if not math.isfinite(span_ms):
+        raise ValueError('Ringdown time span exceeds the supported numeric range')
+    x = [(t - times[0]) / span_ms for t in times]
+    mean_x = math.fsum(x) / count
+    mean_y = math.fsum(log_amplitudes) / count
+    centered_x = [value - mean_x for value in x]
+    centered_y = [value - mean_y for value in log_amplitudes]
+    slope = (math.fsum(dx * dy for dx, dy in zip(centered_x, centered_y))
+             / math.fsum(dx * dx for dx in centered_x))
+    if slope >= 0 or min(log_amplitudes) == max(log_amplitudes):
+        raise ValueError('Ringdown fit requires a decaying amplitude envelope')
+    tau_ms = -span_ms / slope
+    if not math.isfinite(tau_ms) or tau_ms <= 0:
+        raise ValueError('Fitted decay time exceeds the supported numeric range')
+    residual_ss = math.fsum((dy - slope * dx)**2 for dx, dy in zip(centered_x, centered_y))
+    total_ss = math.fsum(dy * dy for dy in centered_y)
+    r_squared = max(0.0, 1 - residual_ss / total_ss)
+    # For an amplitude envelope exp(-t/tau), omega_0^2 = omega_d^2 + 1/tau^2.
+    natural_hz = math.hypot(frequency_hz, (1000 / (2 * math.pi)) / tau_ms)
+    acoustic_q = math.hypot(math.pi * (frequency_hz * (tau_ms / 1000)), 0.5)
+    if not math.isfinite(natural_hz) or not math.isfinite(acoustic_q):
+        raise ValueError('Fitted resonance or Q exceeds the supported numeric range')
+    if acoustic_q < 1:
+        raise ValueError('Fitted acoustic Q is below the workbench model minimum of 1')
+    return RingdownFit(count, tau_ms, r_squared, frequency_hz, natural_hz, acoustic_q)
+
+
+def ringdown_summary(fit):
+    return (f'Ringdown fit ({fit.sample_count} amplitude samples)\n'
+            f'Measured oscillation frequency: {fit.frequency_hz:.10g} Hz\n'
+            f'Amplitude decay time: {fit.tau_ms:.8g} ms\n'
+            f'Log-amplitude R²: {fit.r_squared:.6g}\n'
+            f'Natural resonance: {fit.natural_hz:.10g} Hz\n'
+            f'Loaded acoustic Q: {fit.acoustic_q:.8g}')
+
+
+def apply_ringdown(s, fit, path):
+    note = (f'Derived from ringdown envelope {Path(path).name}, {fit.sample_count} samples, '
+            f'oscillation {fit.frequency_hz:.10g} Hz, amplitude decay time {fit.tau_ms:.8g} ms, '
+            f'log-amplitude R² {fit.r_squared:.6g}.')
+    provenance = dict(s.provenance)
+    for key in ('acoustic_q', 'acoustic_frequency_khz'):
+        provenance[key] = {'status': 'measured', 'note': note}
+    return replace(s, acoustic_q=fit.acoustic_q, acoustic_frequency_khz=fit.natural_hz / 1000,
+                   provenance=provenance)
+
+
 def import_impedance(s, path, scope='bank', notes=''):
     """Import passive small-signal Z; all frequencies are Hz and impedances ohms.
 
@@ -699,6 +789,72 @@ def gui(initial):
     ttk.Button(buttons,text='Load settings',command=load).pack(side='left',padx=3)
     for kind in ['settings','report','sweep']:
         ttk.Button(buttons,text='Save '+kind,command=lambda k=kind:export(k)).pack(side='left',padx=3)
+
+    ringdown = ttk.Frame(book, padding=12)
+    book.add(ringdown, text='Ringdown')
+    ringdown.columnconfigure(0, weight=1)
+    ringdown_path = tk.StringVar()
+    ringdown_frequency = tk.StringVar()
+    fit_preview = tk.StringVar()
+    current_fit = None
+
+    def browse_ringdown():
+        path = filedialog.askopenfilename(parent=root, title='Select ringdown envelope',
+                                          filetypes=[('Ringdown CSV', '*.csv'), ('All files', '*')])
+        if path:
+            ringdown_path.set(path)
+
+    def clear_fit(*args):
+        nonlocal current_fit
+        current_fit = None
+        fit_preview.set('')
+        apply_button.state(['disabled'])
+
+    def preview_ringdown():
+        nonlocal current_fit
+        clear_fit()
+        if not ringdown_path.get():
+            fit_preview.set('Choose the ringdown CSV file first.')
+            return
+        try:
+            frequency_hz = float(ringdown_frequency.get())
+        except ValueError:
+            fit_preview.set('Enter the measured oscillation frequency in Hz.')
+            return
+        try:
+            current_fit = fit_ringdown(ringdown_path.get(), frequency_hz)
+        except (ValueError, OSError, csv.Error, OverflowError) as e:
+            fit_preview.set(str(e))
+            return
+        fit_preview.set(ringdown_summary(current_fit))
+        apply_button.state(['!disabled'])
+
+    def apply_preview():
+        if current_fit is None:
+            return
+        fitted = apply_ringdown(state['settings'], current_fit, ringdown_path.get())
+        state['settings'] = fitted
+        for key in ('acoustic_q', 'acoustic_frequency_khz'):
+            variables[key].set(str(getattr(fitted, key)))
+        apply_button.state(['disabled'])
+        status.set('Applied ringdown Q and acoustic resonance. Click Calculate to refresh the design results.')
+
+    ttk.Label(ringdown, text='CSV with time_ms and amplitude (positive linear envelope)').grid(
+        row=0, column=0, columnspan=2, sticky='w')
+    ttk.Entry(ringdown, textvariable=ringdown_path, width=24).grid(row=1, column=0, sticky='ew', pady=(3, 10))
+    ttk.Button(ringdown, text='Browse…', command=browse_ringdown).grid(row=1, column=1, padx=(6, 0), pady=(3, 10))
+    ttk.Label(ringdown, text='Measured oscillation frequency (Hz)').grid(row=2, column=0, columnspan=2, sticky='w')
+    ttk.Entry(ringdown, textvariable=ringdown_frequency, width=18).grid(row=3, column=0, sticky='w', pady=(3, 10))
+    actions = ttk.Frame(ringdown)
+    actions.grid(row=4, column=0, columnspan=2, sticky='w')
+    ttk.Button(actions, text='Preview fit', command=preview_ringdown).pack(side='left')
+    apply_button = ttk.Button(actions, text='Apply Q and resonance', command=apply_preview, state='disabled')
+    apply_button.pack(side='left', padx=6)
+    ttk.Label(ringdown, textvariable=fit_preview, justify='left', wraplength=440).grid(
+        row=5, column=0, columnspan=2, sticky='w', pady=12)
+    ringdown_path.trace_add('write', clear_fit)
+    ringdown_frequency.trace_add('write', clear_fit)
+
     plot.bind('<Configure>',lambda e:draw())
     calculate_click(); root.mainloop()
 
@@ -740,6 +896,7 @@ def self_test():
     assert abs(acoustic_point(cal,f0,13)['center_peak_bar']-1.3)<1e-12
     assert 'No finite drive' in report(replace(astate,coupling_percent=0))
     assert Settings(**{'radius_mm':36.28}).coupling_percent==1 # old JSON compatible
+    test_ringdown()
     test_measurement_update()
     print('PASS: acoustic energy normalization, pressure/voltage scaling, efficiency scaling, zero coupling, detuning, calibration, old settings.')
     print('PASS: cavity roots/scaling, LC tuning, BVD resonance, parallel scaling, power balance, target inversion, validation, sweep.')
@@ -800,23 +957,99 @@ def test_measurement_update():
     print('PASS: measured CSV formats, interpolation, scope, coverage, rejection, JSON provenance, sweep limit crossing and envelope.')
 
 
+def test_ringdown():
+    import tempfile
+
+    def expect_rejection(path, frequency):
+        try:
+            fit_ringdown(path, frequency)
+        except ValueError:
+            return
+        raise AssertionError(f'Accepted invalid ringdown input at {frequency} Hz: {path.read_text()}')
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'decay.csv'
+        header = 'time_ms,amplitude\n'
+        times = [0, 0.25, 1, 2.75, 5.25]
+        frequency = 20000
+        natural_hz = math.hypot(frequency, 1/(2*math.pi*0.002))
+        for offset, scale in [(0, 1), (123456, 7)]:
+            path.write_text(header + ''.join(f'{t+offset},{scale*math.exp(-t/2)}\n' for t in times))
+            fit = fit_ringdown(path, frequency)
+            assert fit.sample_count == len(times) and fit.frequency_hz == frequency
+            assert math.isclose(fit.tau_ms, 2) and math.isclose(fit.r_squared, 1)
+            assert math.isclose(fit.natural_hz, natural_hz)
+            assert math.isclose(fit.acoustic_q, math.pi*natural_hz*0.002)
+
+        initial = Settings(target='manual', manual_khz=15, pressure_model='calibrated',
+                           sensitivity_kpa_per_v=4, provenance={'radius_mm': {'status': 'datasheet'}})
+        original = asdict(initial)
+        updated = apply_ringdown(initial, fit, path)
+        assert updated.acoustic_q == fit.acoustic_q
+        assert updated.acoustic_frequency_khz == fit.natural_hz / 1000
+        for key in ('acoustic_q', 'acoustic_frequency_khz'):
+            assert origin(updated, key) == 'measured' and updated.provenance[key]['note']
+        assert updated.provenance['radius_mm'] == original['provenance']['radius_mm']
+        assert replace(updated, acoustic_q=initial.acoustic_q,
+                       acoustic_frequency_khz=initial.acoustic_frequency_khz,
+                       provenance=initial.provenance) == initial
+        assert asdict(initial) == original
+        restored = Settings(**json.loads(json.dumps(asdict(updated))))
+        validate(restored)
+        assert restored == updated
+        for invalid_frequency in [0, -1, float('inf'), float('nan'), 1]:  # 1 Hz implies Q < 1
+            expect_rejection(path, invalid_frequency)
+
+        # The log-envelope residuals [+0.1, -0.2, +0.1] leave the slope at -1/ms.
+        path.write_text(header + ''.join(f'{i},{math.exp(y)}\n' for i, y in enumerate([0.1, -1.2, -1.9])))
+        noisy = fit_ringdown(path, frequency)
+        assert math.isclose(noisy.tau_ms, 1) and math.isclose(noisy.r_squared, 2/2.06)
+        for body in ['0,2\n1,1\n', '0,1\n1,1\n2,1\n', '0,1\n1,2\n2,3\n',
+                     '0,4\n1,2\n1,1\n', '0,4\n2,2\n1,1\n', '0,4\n1,2\n2,0\n',
+                     '0,4\n1,2\n2,-1\n', '0,4\n1,nan\n2,1\n', '0,4\n1,2\ninf,1\n']:
+            path.write_text(header + body)
+            expect_rejection(path, frequency)
+        path.write_text('seconds,amplitude\n0,4\n1,2\n2,1\n')
+        expect_rejection(path, frequency)
+    print('PASS: ringdown decay time, resonance, Q, fit quality, validation and saved provenance.')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--report',action='store_true'); parser.add_argument('--config')
     parser.add_argument('--radius-mm',type=float); parser.add_argument('--frequency-khz',type=float)
     parser.add_argument('--csv'); parser.add_argument('--self-test',action='store_true')
+    parser.add_argument('--ringdown-csv', metavar='PATH', help='Fit a time_ms,amplitude envelope CSV')
+    parser.add_argument('--ringdown-frequency-hz', type=float, metavar='HZ',
+                        help='Measured oscillation frequency during free decay')
+    parser.add_argument('--apply-ringdown', action='store_true',
+                        help='Use fitted acoustic Q and resonance for --report, --csv, or --save-config')
     parser.add_argument('--impedance-csv',help='Import f_hz,r_ohm,x_ohm or f_hz,z_ohm,phase_deg')
     parser.add_argument('--impedance-scope',choices=['bank','per piezo'],default='bank')
     parser.add_argument('--measurement-notes',default='')
     parser.add_argument('--save-config',help='Save settings including embedded impedance and provenance')
     args=parser.parse_args()
     if args.self_test: self_test(); return
+    if bool(args.ringdown_csv) != (args.ringdown_frequency_hz is not None):
+        parser.error('--ringdown-csv and --ringdown-frequency-hz must be supplied together')
+    if args.apply_ringdown and not (args.ringdown_csv and (args.save_config or args.report or args.csv)):
+        parser.error('--apply-ringdown requires a ringdown CSV and --report, --csv, or --save-config')
     s=Settings(**json.loads(Path(args.config).read_text())) if args.config else Settings()
     if args.radius_mm is not None: s.radius_mm=args.radius_mm
     if args.frequency_khz is not None: s.target='manual'; s.manual_khz=args.frequency_khz
     if args.impedance_csv:
         s=import_impedance(s,args.impedance_csv,args.impedance_scope,args.measurement_notes)
     validate(s)
+    if args.ringdown_csv:
+        try:
+            fit = fit_ringdown(args.ringdown_csv, args.ringdown_frequency_hz)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(ringdown_summary(fit))
+        if args.apply_ringdown:
+            s = apply_ringdown(s, fit, args.ringdown_csv)
+        elif not (args.report or args.csv or args.save_config):
+            return
     if args.save_config: Path(args.save_config).write_text(json.dumps(asdict(s),indent=2))
     if args.csv: save_csv(s,args.csv)
     if args.report: print(report(s))
