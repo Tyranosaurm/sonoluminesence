@@ -66,7 +66,7 @@ python3 -m tkinter
 7. Click **Calculate**. Inspect the report and flags before using the frequency plots.
 8. Use **Save settings**, **Save report**, and **Save sweep** to export JSON, text, and CSV respectively. **Load settings** restores a JSON configuration.
 
-The left control panel scrolls. The right-hand tabs are **Design results**, **Frequency sweep**, and **Model / instructions**.
+The left control panel scrolls. The right-hand tabs are **Design results**, **Frequency sweep**, **Impedance comparison**, and **Model / instructions**.
 
 The sweep holds the chosen inductor and requested amplifier output constant. Solid curves show the requested ideal response; dashed curves show the maximum sinusoidal response allowed by the entered electrical limits at each frequency. Red shading marks sampled intervals where the requested drive exceeds a limit. These curves do **not** simulate clipping or a physical protection controller. A large solid-curve peak can describe an unattainable operating point. The envelope does not include unspecified voltage, thermal, stability, or material limits. The piezo voltage rating remains explicitly unresolved when entered as zero.
 
@@ -109,6 +109,7 @@ python3 sonoluminescence_designer.py --config settings.json
 | `--csv PATH` | Export a sweep; does not launch the GUI |
 | `--self-test` | Run built-in numerical checks and exit |
 | `--impedance-csv PATH` | Import measured impedance and select the measured model |
+| `--compare-impedance MODEL` | Compare imported or embedded samples with `capacitance` or `BVD` and print the RMS complex impedance error |
 | `--impedance-scope bank` | Interpret CSV as the complete bank (default); use `"per piezo"` for a single unit |
 | `--measurement-notes TEXT` | Record measurement conditions with an imported dataset |
 | `--save-config PATH` | Save JSON, including embedded measurements and provenance; suppresses GUI launch |
@@ -281,6 +282,20 @@ python3 sonoluminescence_designer.py --impedance-csv synthetic_impedance_example
 ```
 
 That example spans 10–60 kHz and represents an artificial 8.5 nF capacitor with 20 ohms series resistance. Its acoustic resonance remains the ideal default cavity mode. Do not interpret its pressure output as calibration of your apparatus.
+
+### Comparing a model with measured impedance
+
+Import the impedance CSV or load settings containing embedded samples. Open **Impedance comparison**, select **capacitance** or **BVD** under **Comparison model**, and click **Compare**. The two plots show the bank's resistance and reactance in ohms. Dots mark imported samples. The line connects model values evaluated at those same frequencies. To try another set of model parameters, edit the per-piezo inputs and click **Compare** again.
+
+For a command-line comparison using the default capacitance model parameters, run
+
+```bash
+python3 sonoluminescence_designer.py --impedance-csv synthetic_impedance_example.csv --compare-impedance capacitance
+```
+
+The bundled example gives 101 samples and an RMS complex impedance error of about `1.15e-9` ohms, reflecting rounding in the synthetic CSV. With `capacitance_nf` set to 9, the error rises to about 42.91 ohms. To compare against parameters and measurements embedded in a saved configuration, use `--config settings.json --compare-impedance BVD`.
+
+The error is `sqrt(mean((R_model - R_measured)^2 + (X_model - X_measured)^2))`, with equal weight for each original sample. Both impedances describe the whole bank. Per-piezo measurements are divided by the parallel count once. The comparison uses the full measurement range independently of the sweep bounds, drive frequency, and acoustic resonance. It evaluates the parameters you entered. The **Impedance model** setting still selects the model for the design report and frequency sweep.
 
 ## Calculation summary
 
